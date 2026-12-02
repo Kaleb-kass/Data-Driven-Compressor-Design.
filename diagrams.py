@@ -226,11 +226,11 @@ def methodology():
     box(ax, 1, 36, 21, 18, "Secop NLE10CN", "hermetic, 10.09 cm³\n12-point map\n+ 5 rating points", edge=BLUE)
     box(ax, 1, 14, 21, 18, "Bitzer 6G-40.2-40P", "semi-hermetic, 126.8 m³/h\npublished efficiency\nequations, 12 points", edge=BLUE)
     box(ax, 25, 14, 23.5, 40, "Crank-angle model",
-        "Slider-crank volume V(θ)\n\nMass balance\n$dm/dt=\\dot m_{in}-\\dot m_{out}$\n\nEnergy balance\n$d(mu)/dt=\\dot m_{in}h_{in}$\n$-\\,\\dot m_{out}h-p\\,dV/dt$\n\nValve flow\n$\\dot m=C_dA\\,x\\sqrt{2\\rho\\Delta p}$\n\nSuction heating,\nelectrical losses", edge=ORANGE, face="#fff3ec")
+        "Slider-crank volume V(θ)\n\nMass balance\n$dm/dt=\\dot m_{in}-\\dot m_{out}$\n\nEnergy balance\n$d(mu)/dt=\\dot m_{in}h_{in}$\n$-\\,\\dot m_{out}h-p\\,dV/dt+\\dot Q_w$\n\nValve flow\n$\\dot m=C_dA\\,x\\sqrt{2\\rho\\Delta p}$\n\nSuction heating,\nelectrical losses", edge=ORANGE, face="#fff3ec")
     box(ax, 55.5, 14, 20.5, 40, "Least squares",
         "Fit 5 parameters:\n\nclearance\nsuction valve area\nsuction heating fraction\nelectro-mech. efficiency\nconstant loss\n\nResiduals: relative errors\nin mass flow and power\n\nFit points only", edge=AQUA, face="#ecfaf6")
     tests = ["Verification: step size,\nmass, energy, ideal limit", "Held-out rating points", "Leave-one-out,\nrandom starts",
-             "Extrapolation\nand baselines", "Ablation, sensitivity,\nvalve losses"]
+             "Extrapolation\nand regressions", "Removing parts, sensitivity,\nvalve losses"]
     for i, t in enumerate(tests):
         box(ax, 79, 46.8 - 8.2 * i, 20, 7.2, t, fs=8.2)
     arrow(ax, (22, 45), (25, 45)); arrow(ax, (22, 23), (25, 23))
@@ -253,9 +253,9 @@ def solver():
     b = [(88, 9, "Input: evaporating, condensing and suction\ntemperature, geometry, parameters", PALE, MUTED),
          (74, 9, "Guess the cylinder inlet enthalpy $h_2$", PALE, MUTED),
          (58, 11, "March one cycle, 720 crank-angle steps (Heun):\nvalve lift, flows, mass and temperature", "#fff3ec", ORANGE),
-         (43, 9, "Cycle repeats?\nmass change and in–out difference < $10^{-6}$", "#eef4fd", BLUE),
+         (43, 9, "Cycle repeats?\nmass flow change < $10^{-6}$, wall change < 0.01 K", "#eef4fd", BLUE),
          (28, 9, "Indicated work, electrical power,\nnew $h_2=h_1+f\\,P_{el}/\\dot m$", PALE, MUTED),
-         (14, 9, "Inlet enthalpy converged?\ndifference < 1 J/kg", "#eef4fd", BLUE),
+         (14, 9, "Inlet enthalpy converged?\ndifference < 5 J/kg", "#eef4fd", BLUE),
          (1, 8, "Output: mass flow, power, efficiencies, loop", PALE, MUTED)]
     for y, h, t, f, e in b:
         box(ax, X, y, W, h, t, edge=e, face=f, fs=8.8)
