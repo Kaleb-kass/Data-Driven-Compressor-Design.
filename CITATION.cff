@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this model, please cite it as below."
+title: "Data-Driven Compressor Design: a crank-angle model of propane reciprocating compressors"
+authors:
+  - family-names: "Kassa Lafebo"
+    given-names: "Kaleb"
+date-released: 2026-12-02
+url: "https://github.com/Kaleb-kass/Data-Driven-Compressor-Design."
+license: MIT
