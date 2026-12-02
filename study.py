@@ -34,7 +34,7 @@ def errs(c, pts, steps=STEPS):
     return np.array(out)
 
 
-def fit(name, train, x0=X0, fixed=None):
+def fit(name, train, x0=X0, fixed=None, over=None, steps=STEPS):
     """Least-squares fit on train. fixed: {index: value} keeps a parameter constant."""
     fixed = fixed or {}
     free = [i for i in range(5) if i not in fixed]
@@ -48,7 +48,7 @@ def fit(name, train, x0=X0, fixed=None):
 
     def res(z):
         try:
-            return errs(build(name, full(z)), train).ravel()
+            return errs(build(name, full(z), **(over or {})), train, steps).ravel()
         except ValueError:
             return np.full(2 * len(train), 1.0)
 
@@ -59,10 +59,12 @@ def fit(name, train, x0=X0, fixed=None):
 
 
 def job_fit(a):
-    name, train, test, x0, fixed, tag = a
+    name, train, test, x0, fixed, tag, *more = a
+    over, steps = (list(more) + [{}, STEPS][len(more):])[:2]
     try:
-        x, s = fit(name, train, x0, fixed)
-        e_tr, e_te = errs(build(name, x), train).tolist(), errs(build(name, x), test).tolist() if test else []
+        x, s = fit(name, train, x0, fixed, over, steps)
+        c = build(name, x, **over)
+        e_tr, e_te = errs(c, train, steps).tolist(), errs(c, test, steps).tolist() if test else []
     except ValueError as exc:
         return dict(tag=tag, failed=str(exc)[:120], x=[float("nan")] * 5, cost=float("nan"), at_bound=[], jac=[], resid=[],
                     train=[[float("nan")] * 2], test=[[float("nan")] * 2])
@@ -94,7 +96,7 @@ def verification():
     limit = []
     for scale in (1, 2, 4, 8):
         z = replace(c, a_suc=0.05 * scale, a_dis=0.05 * scale, crack_suc=0.0, crack_dis=0.0,
-                    full_suc=10e3 / scale, full_dis=10e3 / scale, heat_frac=0.0)
+                    full_suc=10e3 / scale, full_dis=10e3 / scale, heat_frac=0.0, c_ht=0.0)
         r = simulate(z, -10, 45, 32, 11520)
         ps, pd = r["p_s"], r["p_d"]
         s1 = CP.PropsSI("S", "P", ps, "T", 305.15, "R290")
@@ -125,7 +127,7 @@ def rating():
 
 
 # ---------------------------------------------------------------- baselines
-def baseline(train, test):
+def baseline(train, test, deg=2):
     """eta_vol linear and eta_global quadratic in pressure ratio, fitted on the same points as the model."""
     vs = np.pi / 4 * calibrated("secop").bore ** 2 * calibrated("secop").stroke * 2900 / 60
 
@@ -139,7 +141,7 @@ def baseline(train, test):
     rp = np.array([a[0] for a in f])
     ev = np.array([d["m"] / (a[1] * vs) for d, a in zip(train, f)])
     eg = np.array([d["m"] * a[2] / d["p"] for d, a in zip(train, f)])
-    cv, cg = np.polyfit(rp, ev, 1), np.polyfit(rp, eg, 2)
+    cv, cg = np.polyfit(rp, ev, 1), np.polyfit(rp, eg, deg)
     fitted, rule = [], []
     for d in test:
         r, rho, w = feats(d)
@@ -204,6 +206,54 @@ def operating_map():
     return rows
 
 
+def efficiency_curves():
+    rows = []
+    for name, te, tcs in (("secop", -10, range(15, 66, 5)), ("secop", 5, range(25, 66, 5)), ("secop", -25, range(5, 61, 5)),
+                          ("bitzer", 0, range(15, 61, 5))):
+        c = calibrated(name)
+        for tc in tcs:
+            r = simulate(c, te, tc, te + 28 if name == "bitzer" else 32)
+            rows.append(dict(machine=name, te=te, tc=tc, rp=r["pressure_ratio"], eta_v=r["eta_vol"], eta_g=r["eta_global"],
+                             in_range=bool(40 <= tc <= 55)))
+    return rows
+
+
+def speed():
+    """Model only: no speed data were available, fitted losses are kept constant."""
+    rows = []
+    for name, te, ts, rpms in (("secop", -10, 32, (1500, 2000, 2500, 2900, 3500)), ("bitzer", 0, 28, (900, 1200, 1450, 1800))):
+        for n in rpms:
+            c = replace(calibrated(name), rpm=n)
+            r = simulate(c, te, 45, ts)
+            q = capacity(r, 45, 45)
+            rows.append(dict(machine=name, rpm=n, m=r["m_dot"] * 3600, P=r["power_el"], COP=q / r["power_el"],
+                             eta_v=r["eta_vol"], eta_g=r["eta_global"]))
+    return rows
+
+
+def discharge_check():
+    """Bitzer: discharge superheats reported by Da Riva and Del Col with the internal heat exchanger (SH1 20 -> SH3 35
+    at the lowest, SH1 35 -> SH3 50 at the highest condensing pressure). Shell adiabatic to the surroundings."""
+    c, rows = calibrated("bitzer"), []
+    for tc, sh, sh3 in ((40, 20, 35), (55, 35, 50)):
+        r = simulate(c, 0, tc, sh)
+        rows.append(dict(tc=tc, sh=sh, t_dis_reported=tc + sh3, t_dis_shell=r["t_dis_shell"], t_dis_cylinder=r["t_dis"]))
+    s = calibrated("secop")
+    sec = [dict(te=te, tc=tc, shell=simulate(s, te, tc, 32)["t_dis_shell"]) for te, tc in ((-35, 55), (-10, 45), (10, 45))]
+    return dict(bitzer=rows, secop=sec)
+
+
+def verification_bitzer():
+    c = calibrated("bitzer")
+    ref, rows = simulate(c, 0, 45, 28, 5760), []
+    for n in (360, 720, 1440, 2880):
+        r = simulate(c, 0, 45, 28, n)
+        w = r["power_ind"] * 60 / c.rpm / c.cylinders
+        rows.append(dict(steps=n, dm_pct=100 * (r["m_dot"] / ref["m_dot"] - 1), dP_pct=100 * (r["power_el"] / ref["power_el"] - 1),
+                         energy_pct=100 * (r["m_cycle"] * (r["h_out"] - r["h_s"]) / w - 1), converged=r["converged"]))
+    return rows
+
+
 def low_superheat():
     """Bitzer: outside the fitted 21-35 K range the paper reports lubricant effects the model does not contain."""
     c, rows = calibrated("bitzer"), []
@@ -229,6 +279,8 @@ def main():
     R["rating"] = rating()
     R["valve_loss"], R["valve_area"] = valve_study()
     R["sensitivity"], R["map"], R["low_superheat"] = sensitivity(), operating_map(), low_superheat()
+    R["efficiency"], R["speed"], R["discharge"], R["verification_bitzer"] = (efficiency_curves(), speed(), discharge_check(),
+                                                                             verification_bitzer())
     print("physics studies done", flush=True)
 
     S = load_secop()
@@ -243,8 +295,11 @@ def main():
         jobs.append(("secop", M, H, x0, None, f"start{k}"))
     jobs += [("secop", lo45, hi55, X0, None, "train45_test55"), ("secop", hi55, lo45, X0, None, "train55_test45"),
              ("secop", cold, warm, X0, None, "trainCold_testWarm"), ("secop", warm, cold, X0, None, "trainWarm_testCold"),
-             ("secop", M, H, X0, {1: 0.30}, "no_valve_loss"), ("secop", M, H, X0, {2: 0.0}, "no_suction_heating"),
+             ("secop", M, H, X0, None, "no_cylinder_heat", {"c_ht": 0.0}), ("secop", M, H, X0, {2: 0.0}, "no_suction_heating"),
              ("secop", M, H, X0, {4: 0.0}, "no_constant_loss")]
+    # no valve loss: valves opened 3 to 4 times wider than calibrated; needs finer steps to stay stable
+    for k, x0 in enumerate(([0.016, 0.1, 0.40, 0.67, 0.06], [0.025, 0.1, 0.30, 0.66, 0.05], [0.03, 0.1, 0.25, 0.62, 0.05])):
+        jobs.append(("secop", M, H, x0, {1: 0.10}, f"no_valve_loss{k}", {}, 2880))
     B = load_bitzer()
     jobs += [("bitzer", [d for d in B if d["set"] == "map"], [d for d in B if d["set"] != "map"], X0, None, "bitzer_full")]
     with ProcessPoolExecutor(10) as ex:
@@ -268,18 +323,38 @@ def main():
                                  x=F[f"loo{i}"]["x"]) for i in range(12)])
     R["multistart"] = [dict(tag=t, cost=F[t]["cost"], x=F[t]["x"]) for t in ["full"] + [f"start{k}" for k in range(8)]]
     R["ablation"] = {t: dict(fit=summ(F[t]["train"]), held_out=summ(F[t]["test"]), x=F[t]["x"], at_bound=F[t]["at_bound"])
-                     for t in ("full", "no_valve_loss", "no_suction_heating", "no_constant_loss")}
+                     for t in ("full", "no_cylinder_heat", "no_suction_heating", "no_constant_loss")}
+    nv = [F[f"no_valve_loss{k}"] for k in range(3)]
+    R["ablation"]["no_valve_loss_all_starts"] = [dict(cost=f["cost"], x=f["x"], failed=f.get("failed")) for f in nv]
+    ok = [f for f in nv if f["cost"] == f["cost"]]
+    if ok:
+        b = min(ok, key=lambda f: f["cost"])
+        R["ablation"]["no_valve_loss"] = dict(fit=summ(b["train"]), held_out=summ(b["test"]), x=b["x"], at_bound=b["at_bound"])
+    # prediction error bars: twice the leave-one-out RMSE; spread of the 12 refitted models at the held-out points
+    L = np.array([F[f"loo{i}"]["test"][0] for i in range(12)])
+    rmse = np.sqrt((L ** 2).mean(axis=0))
+    T = np.array([F[f"loo{i}"]["x"] for i in range(12)])
+    spread = []
+    for d, e in zip(H, F["full"]["test"]):
+        E = np.array([errs(build("secop", t), [d])[0] for t in T])
+        spread.append(dict(te=d["te"], tc=d["tc"], m_err=e[0], p_err=e[1], m_spread=[E[:, 0].min(), E[:, 0].max()],
+                           p_spread=[E[:, 1].min(), E[:, 1].max()]))
+    R["prediction"] = dict(rmse_m_pct=100 * rmse[0], rmse_p_pct=100 * rmse[1],
+                           inside_2rmse_m=int(sum(abs(q["m_err"]) <= 2 * rmse[0] for q in spread)),
+                           inside_2rmse_p=int(sum(abs(q["p_err"]) <= 2 * rmse[1] for q in spread)), points=spread)
     R["extrapolation"] = {}
     for t, tr, te in (("full", M, H), ("train45_test55", lo45, hi55), ("train55_test45", hi55, lo45),
                       ("trainCold_testWarm", cold, warm), ("trainWarm_testCold", warm, cold)):
         bf, rule = baseline(tr, te)
         R["extrapolation"][t] = dict(model=summ(F[t]["test"]), baseline=summ(bf),
+                                     baseline_linear=summ(baseline(tr, te, 1)[0]),
                                      rule_m_mean=round(float(np.abs(np.array(rule)[:, 0]).mean() * 100), 2),
                                      at_bound=F[t]["at_bound"], x=F[t]["x"])
     bl = [baseline(M[:i] + M[i + 1:], [M[i]])[0][0] for i in range(12)]
     R["loo"]["baseline_summary"] = summ(bl)
+    R["loo"]["baseline_linear_summary"] = summ([baseline(M[:i] + M[i + 1:], [M[i]], 1)[0][0] for i in range(12)])
     R["bitzer"] = dict(fit=summ(F["bitzer_full"]["train"]), held_out=summ(F["bitzer_full"]["test"]), x=F["bitzer_full"]["x"])
-    for k in ("rating", "valve_loss", "valve_area", "sensitivity", "map", "low_superheat"):
+    for k in ("efficiency", "speed", "rating", "valve_loss", "valve_area", "sensitivity", "map", "low_superheat"):
         save(k, R[k])
     (OUT / "results.json").write_text(json.dumps(R, indent=1, default=float))
     print("done")
