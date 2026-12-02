@@ -154,7 +154,7 @@ def main():
             ("Volumetric efficiency", f"{r['eta_vol'] * 100:.1f} %"), ("Global efficiency", f"{r['eta_global'] * 100:.1f} %"))):
         col.metric(name, val)
     st.caption(f"Pressure ratio {r['pressure_ratio']:.2f} · suction gas at the cylinder {r['t_suc_heated']:.0f} °C · "
-               f"cylinder discharge temperature {r['t_dis']:.0f} °C (adiabatic cylinder, not validated) · "
+               f"cylinder discharge temperature {r['t_dis']:.0f} °C (not validated) · "
                f"capacity with saturated liquid.")
 
     t1, t2, t3, t4, t5 = st.tabs(["P-V diagram", "Valves", "Crank", "Map", "Validation"])

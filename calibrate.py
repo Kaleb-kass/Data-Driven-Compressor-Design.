@@ -36,11 +36,11 @@ HI = [0.12, 0.30, 0.80, 0.98, 0.60]
 P_SCALE = {"secop": 300.0, "bitzer": 20000.0}
 
 
-def build(name, x):
+def build(name, x, **over):
     c, a, hf, eta, loss = (float(v) for v in x)
     # discharge port taken as 0.7 of the suction port: the data cannot separate the two
     return Compressor(**GEOMETRY[name], clearance=c, a_suc=a, a_dis=0.7 * a, heat_frac=hf, eta_em=eta,
-                      p_loss0=loss * P_SCALE[name])
+                      p_loss0=loss * P_SCALE[name], **over)
 
 
 def load_secop():

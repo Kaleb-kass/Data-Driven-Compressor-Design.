@@ -30,6 +30,7 @@ class Compressor:
     crack_dis: float = 5e3
     full_suc: float = 10e3     # extra pressure difference to full lift, Pa
     full_dis: float = 30e3
+    c_ht: float = 0.7          # Annand heat transfer coefficient; 0 = adiabatic cylinder
 
     def __post_init__(self):
         if min(self.bore, self.stroke, self.rod, self.rpm, self.a_suc, self.a_dis, self.eta_em,
@@ -87,8 +88,11 @@ def _integrate(c, p_s, p_d, t_s, steps=720, max_cycles=40, tol=1e-6, start=None)
     th = np.arange(steps + 1) * dth
     vol = c.volume(th).tolist()
     as_, ad_ = c.a_suc * c.piston_area, c.a_dis * c.piston_area
+    # Annand: h = c_ht (k/D) Re^0.7, Re = rho * mean piston speed * D / mu; k and mu at the cylinder inlet
+    mu, k = CP.PropsSI("V", "P", p_s, "T", t_s, FLUID), CP.PropsSI("L", "P", p_s, "T", t_s, FLUID)
+    c_h = c.c_ht * k / c.bore * (2 * c.stroke * c.rpm / 60 * c.bore / mu) ** 0.7
 
-    def rates(m, t, v, dv):
+    def rates(m, t, v, dv, tw):
         rho = m / v
         st.update(CP.DmassT_INPUTS, rho, t)
         p = st.p()
@@ -101,36 +105,42 @@ def _integrate(c, p_s, p_d, t_s, steps=720, max_cycles=40, tol=1e-6, start=None)
         dm = mi - mo
         # du = cv dT + (p - T dp/dT)/rho^2 drho; drho from the mass and volume change
         drho = (dm - rho * dv) / v
-        dudt = (mi * (h_s - u) - mo * (h - u) - p * dv) / m
+        ha = c_h * rho ** 0.7 * (2 * c.piston_area + 4 * v / c.bore)  # head, piston and liner area
+        dudt = (mi * (h_s - u) - mo * (h - u) - p * dv + ha * (tw - t)) / m
         d_t = (dudt - (p - t * dpdt) / rho ** 2 * drho) / cv
-        return dm, d_t, p, ls, ld, mi, mo, mo * h
+        return dm, d_t, p, ls, ld, mi, mo, mo * h, ha, ha * t
 
     # start at top dead centre, filled with gas at discharge pressure
     if start is None:
         t = t_s * (p_d / p_s) ** 0.12
         m = CP.PropsSI("D", "P", p_d, "T", t, FLUID) * vol[0]
+        tw = 0.5 * (t_s + t)
     else:
-        m, t = start
+        m, t, tw = start
     last, done = None, False
     for _ in range(max_cycles):
-        out = np.empty((steps, 6))
+        out = np.empty((steps, 8))
         for i in range(steps):
             v0, v1 = vol[i], vol[i + 1]
             dv = (v1 - v0) / dt
-            k1 = rates(m, t, v0, dv)
-            k2 = rates(m + k1[0] * dt, t + k1[1] * dt, v1, dv)
+            k1 = rates(m, t, v0, dv, tw)
+            k2 = rates(m + k1[0] * dt, t + k1[1] * dt, v1, dv, tw)
             out[i] = (k1[2], k1[3], k1[4], 0.5 * (k1[5] + k2[5]), 0.5 * (k1[6] + k2[6]),
-                      0.5 * (k1[7] + k2[7]))
+                      0.5 * (k1[7] + k2[7]), 0.5 * (k1[8] + k2[8]), 0.5 * (k1[9] + k2[9]))
             m += 0.5 * (k1[0] + k2[0]) * dt
             t += 0.5 * (k1[1] + k2[1]) * dt
         m_in, m_out = out[:, 3].sum() * dt, out[:, 4].sum() * dt
         done = last is not None and abs(m_in - last) < tol * m_in and abs(m_in - m_out) < tol * m_in
+        # wall temperature for zero net heat over the cycle
+        tw_new = out[:, 7].sum() / out[:, 6].sum() if c.c_ht > 0 else tw
+        done = done and abs(tw_new - tw) < 0.01
         last = m_in
         if done:
             break
+        tw = tw_new
     return dict(theta=th[:-1], volume=np.array(vol[:-1]), pressure=out[:, 0], lift_suc=out[:, 1],
                 lift_dis=out[:, 2], m_cycle=m_in, m_out=m_out,
-                h_out=out[:, 5].sum() / max(out[:, 4].sum(), 1e-30), h_s=h_s, converged=bool(done), end=(m, t))
+                h_out=out[:, 5].sum() / max(out[:, 4].sum(), 1e-30), h_s=h_s, converged=bool(done), end=(m, t, tw), t_wall=tw)
 
 
 def simulate(c, te, tc, t_suc, steps=720):
@@ -161,7 +171,7 @@ def simulate(c, te, tc, t_suc, steps=720):
         p_el = p_ind / c.eta_em + c.p_loss0
         new = h1 + c.heat_frac * p_el / m_dot
         gap = new - h_in
-        if abs(gap) < 1.0:  # J/kg
+        if abs(gap) < 5.0:  # J/kg
             break
         if prev is None or gap == prev[1]:
             step = 0.8 * gap
@@ -176,7 +186,9 @@ def simulate(c, te, tc, t_suc, steps=720):
     r.update(p_s=p_s, p_d=p_d, pressure_ratio=p_d / p_s, m_dot=m_dot, power_ind=p_ind, power_el=p_el,
              eta_vol=m_dot / (rho1 * c.swept * rev * c.cylinders), eta_global=m_dot * (h_is - h1) / p_el,
              t_suc_heated=t_in - 273.15, h1=h1, rho1=rho1,
-             t_dis=CP.PropsSI("T", "P", p_d, "H", r["h_out"], FLUID) - 273.15)
+             t_dis=CP.PropsSI("T", "P", p_d, "H", r["h_out"], FLUID) - 273.15,
+             # shell outlet if no heat leaves to the surroundings: all electrical power stays in the gas
+             t_dis_shell=CP.PropsSI("T", "P", p_d, "H", h1 + p_el / m_dot, FLUID) - 273.15)
     return r
 
 
