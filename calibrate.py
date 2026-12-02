@@ -96,7 +96,7 @@ def fit(name, pts):
         except ValueError:
             return np.full(2 * len(train), 1.0)
 
-    s = least_squares(residual, X0, bounds=(LO, HI), x_scale=[0.03, 0.04, 0.3, 0.2, 0.2], diff_step=1e-2)
+    s = least_squares(residual, X0, bounds=(LO, HI), x_scale=[0.03, 0.04, 0.3, 0.2, 0.2], diff_step=3e-2)
     return s.x
 
 

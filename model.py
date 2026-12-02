@@ -77,7 +77,7 @@ def _state():
     return s
 
 
-def _integrate(c, p_s, p_d, t_s, steps=720, max_cycles=12, tol=1e-4):
+def _integrate(c, p_s, p_d, t_s, steps=720, max_cycles=40, tol=1e-6, start=None):
     """March one cylinder to a periodic cycle. Returns arrays over the last cycle."""
     st = _state()
     rho_s = CP.PropsSI("D", "P", p_s, "T", t_s, FLUID)
@@ -106,8 +106,11 @@ def _integrate(c, p_s, p_d, t_s, steps=720, max_cycles=12, tol=1e-4):
         return dm, d_t, p, ls, ld, mi, mo, mo * h
 
     # start at top dead centre, filled with gas at discharge pressure
-    t = t_s * (p_d / p_s) ** 0.12
-    m = CP.PropsSI("D", "P", p_d, "T", t, FLUID) * vol[0]
+    if start is None:
+        t = t_s * (p_d / p_s) ** 0.12
+        m = CP.PropsSI("D", "P", p_d, "T", t, FLUID) * vol[0]
+    else:
+        m, t = start
     last, done = None, False
     for _ in range(max_cycles):
         out = np.empty((steps, 6))
@@ -121,13 +124,13 @@ def _integrate(c, p_s, p_d, t_s, steps=720, max_cycles=12, tol=1e-4):
             m += 0.5 * (k1[0] + k2[0]) * dt
             t += 0.5 * (k1[1] + k2[1]) * dt
         m_in, m_out = out[:, 3].sum() * dt, out[:, 4].sum() * dt
-        done = last is not None and abs(m_in - last) < tol * m_in and abs(m_in - m_out) < 5 * tol * m_in
+        done = last is not None and abs(m_in - last) < tol * m_in and abs(m_in - m_out) < tol * m_in
         last = m_in
         if done:
             break
     return dict(theta=th[:-1], volume=np.array(vol[:-1]), pressure=out[:, 0], lift_suc=out[:, 1],
                 lift_dis=out[:, 2], m_cycle=m_in, m_out=m_out,
-                h_out=out[:, 5].sum() / max(out[:, 4].sum(), 1e-30), h_s=h_s, converged=bool(done))
+                h_out=out[:, 5].sum() / max(out[:, 4].sum(), 1e-30), h_s=h_s, converged=bool(done), end=(m, t))
 
 
 def simulate(c, te, tc, t_suc, steps=720):
@@ -144,10 +147,11 @@ def simulate(c, te, tc, t_suc, steps=720):
     h_is = CP.PropsSI("H", "P", p_d, "S", s1, FLUID)
     rev = c.rpm / 60
 
-    h_in = h1
-    for _ in range(15):
+    h_in, start, prev = h1, None, None
+    for _ in range(25):
         t_in = CP.PropsSI("T", "P", p_s, "H", h_in, FLUID)
-        r = _integrate(c, p_s, p_d, t_in, steps)
+        r = _integrate(c, p_s, p_d, t_in, steps, start=start)
+        start = r["end"]
         m_dot = r["m_cycle"] * rev * c.cylinders
         if not m_dot > 0:
             raise ValueError("No flow: clearance or valve losses are too large for this pressure ratio.")
@@ -156,9 +160,17 @@ def simulate(c, te, tc, t_suc, steps=720):
         p_ind = w_ind * rev * c.cylinders
         p_el = p_ind / c.eta_em + c.p_loss0
         new = h1 + c.heat_frac * p_el / m_dot
-        if abs(new - h_in) < 100.0:
+        gap = new - h_in
+        if abs(gap) < 1.0:  # J/kg
             break
-        h_in += 0.8 * (new - h_in)
+        if prev is None or gap == prev[1]:
+            step = 0.8 * gap
+        else:  # secant
+            step = -gap * (h_in - prev[0]) / (gap - prev[1])
+        prev = (h_in, gap)
+        h_in += step if abs(step) < 3 * abs(gap) else 0.8 * gap
+        if not h1 - 1.0 <= h_in < h1 + 6e5:
+            raise ValueError("Suction heating did not converge: reduce the heat fraction.")
     else:
         raise ValueError("Suction heating did not converge: reduce the heat fraction.")
     r.update(p_s=p_s, p_d=p_d, pressure_ratio=p_d / p_s, m_dot=m_dot, power_ind=p_ind, power_el=p_el,

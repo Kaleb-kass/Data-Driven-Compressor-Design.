@@ -21,9 +21,9 @@ Five parameters are fitted per compressor: clearance, suction valve area, suctio
 | Source | manufacturer data sheet [1] | published efficiency equations (8) and (9) [2] |
 | Used in the fit | 12-point map | 4 corner points of the superheated range |
 | Held out | 5 standard rating points | 8 points inside that range |
-| Mass flow error, held out: mean / max | 1.8 % / 4.9 % | 0.7 % / 1.4 % |
-| Power error, held out: mean / max | 0.8 % / 1.4 % | 0.2 % / 0.3 % |
-| Cooling capacity error, held out: mean / max | 1.9 % / 5.0 % | not checked |
+| Mass flow error, held out: mean / max | 1.8 % / 4.8 % | 0.7 % / 1.4 % |
+| Power error, held out: mean / max | 0.8 % / 1.7 % | 0.2 % / 0.3 % |
+| Cooling capacity error, held out: mean / max | 1.9 % / 4.9 % | not checked |
 
 Checks: the gas enthalpy rise equals the indicated work within 0.05 %, and going from 720 to 2880 steps changes mass flow and power by at most about 0.1 %.
 
@@ -39,6 +39,8 @@ python calibrate.py       # optional: repeat the calibration and the figure
 |---|---|
 | `model.py` | compressor model |
 | `calibrate.py` | calibration and validation |
+| `study.py` | further numerical tests (in progress, no results yet) |
+| `diagrams.py` | cycle and methodology figures |
 | `main.py` | Streamlit app |
 | `data/` | reference data and fitted parameters |
 

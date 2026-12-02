@@ -1,0 +1,289 @@
+"""Numerical tests of the compressor model for reporting. Run: python study.py
+
+Writes results/results.json and results/*.csv. Calibrated parameters come from data/calibration.json.
+All fits here are repeated from scratch; nothing is tuned on the points it is tested on.
+"""
+import csv
+import json
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+
+import CoolProp.CoolProp as CP
+import numpy as np
+from scipy.optimize import least_squares
+
+from calibrate import HI, LO, X0, build, da_riva_del_col, load_bitzer, load_secop
+from model import Compressor, capacity, p_sat, simulate
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE / "results"
+STEPS = 720  # 360 makes the fit objective too rough for the optimiser
+KEYS = ("clearance", "a_suc", "heat_frac", "eta_em", "loss")
+
+
+def calibrated(name):
+    return Compressor(**json.loads((HERE / "data" / "calibration.json").read_text())[name]["parameters"])
+
+
+def errs(c, pts, steps=STEPS):
+    out = []
+    for d in pts:
+        r = simulate(c, d["te"], d["tc"], d["ts"], steps)
+        out.append((r["m_dot"] / d["m"] - 1, r["power_el"] / d["p"] - 1))
+    return np.array(out)
+
+
+def fit(name, train, x0=X0, fixed=None):
+    """Least-squares fit on train. fixed: {index: value} keeps a parameter constant."""
+    fixed = fixed or {}
+    free = [i for i in range(5) if i not in fixed]
+
+    def full(z):
+        x = np.array(X0, float)
+        for i, v in fixed.items():
+            x[i] = v
+        x[free] = z
+        return x
+
+    def res(z):
+        try:
+            return errs(build(name, full(z)), train).ravel()
+        except ValueError:
+            return np.full(2 * len(train), 1.0)
+
+    scale = np.array([0.03, 0.04, 0.3, 0.2, 0.2])
+    s = least_squares(res, np.array(x0)[free], bounds=(np.array(LO)[free], np.array(HI)[free]),
+                      x_scale=scale[free], diff_step=3e-2, max_nfev=80)
+    return full(s.x), s
+
+
+def job_fit(a):
+    name, train, test, x0, fixed, tag = a
+    try:
+        x, s = fit(name, train, x0, fixed)
+        e_tr, e_te = errs(build(name, x), train).tolist(), errs(build(name, x), test).tolist() if test else []
+    except ValueError as exc:
+        return dict(tag=tag, failed=str(exc)[:120], x=[float("nan")] * 5, cost=float("nan"), at_bound=[], jac=[], resid=[],
+                    train=[[float("nan")] * 2], test=[[float("nan")] * 2])
+    at = [KEYS[i] for i in range(5) if i not in (fixed or {}) and
+          (x[i] - LO[i] < 1e-3 * (HI[i] - LO[i]) or HI[i] - x[i] < 1e-3 * (HI[i] - LO[i]))]
+    return dict(tag=tag, x=x.tolist(), cost=float(s.cost), at_bound=at, jac=s.jac.tolist(), resid=s.fun.tolist(),
+                nfev=int(s.nfev), train=e_tr, test=e_te)
+
+
+def summ(e):
+    e = np.abs(np.array(e)) * 100
+    return dict(n=len(e), m_mean=round(e[:, 0].mean(), 2), m_max=round(e[:, 0].max(), 2),
+                p_mean=round(e[:, 1].mean(), 2), p_max=round(e[:, 1].max(), 2))
+
+
+# ---------------------------------------------------------------- verification
+def verification():
+    c = calibrated("secop")
+    ref = simulate(c, -10, 45, 32, 5760)
+    step = []
+    for n in (180, 360, 720, 1440, 2880):
+        r = simulate(c, -10, 45, 32, n)
+        w = r["power_ind"] * 60 / c.rpm
+        step.append(dict(steps=n, dm_pct=100 * (r["m_dot"] / ref["m_dot"] - 1),
+                         dP_pct=100 * (r["power_el"] / ref["power_el"] - 1),
+                         energy_pct=100 * (r["m_cycle"] * (r["h_out"] - r["h_s"]) / w - 1),
+                         mass_pct=100 * (r["m_out"] / r["m_cycle"] - 1), converged=r["converged"]))
+    # exact limit: no valve loss, no suction heating -> isentropic closed-form cycle
+    limit = []
+    for scale in (1, 2, 4, 8):
+        z = replace(c, a_suc=0.05 * scale, a_dis=0.05 * scale, crack_suc=0.0, crack_dis=0.0,
+                    full_suc=10e3 / scale, full_dis=10e3 / scale, heat_frac=0.0)
+        r = simulate(z, -10, 45, 32, 11520)
+        ps, pd = r["p_s"], r["p_d"]
+        s1 = CP.PropsSI("S", "P", ps, "T", 305.15, "R290")
+        rd, hd = CP.PropsSI("D", "P", pd, "S", s1, "R290"), CP.PropsSI("H", "P", pd, "S", s1, "R290")
+        ev = 1 - z.clearance * (rd / r["rho1"] - 1)
+        w = (hd - r["h1"])
+        limit.append(dict(valve_scale=scale, eta_v_model=r["eta_vol"], eta_v_exact=ev,
+                          d_eta_pct=100 * (r["eta_vol"] / ev - 1),
+                          dw_pct=100 * (r["power_ind"] / r["m_dot"] / w - 1), converged=r["converged"]))
+    return dict(step=step, limit=limit)
+
+
+# ---------------------------------------------------------------- rating tests
+def rating():
+    c, rows = calibrated("secop"), []
+    names = {(-23.3, 54.4): "ASHRAE LBP", (-25, 55): "CECOMAF LBP", (-35, 40): "EN 12900 LBP",
+             (-6.7, 54.4): "ASHRAE MBP", (-10, 45): "EN 12900 MBP"}
+    for d in load_secop():
+        if d["set"] != "rating":
+            continue
+        r = simulate(c, d["te"], d["tc"], d["ts"])
+        q = capacity(r, d["tc"], d["tl"])
+        rows.append(dict(test=names[(d["te"], d["tc"])], te=d["te"], tc=d["tc"], t_suc=d["ts"], t_liq=d["tl"],
+                         m_ref=d["m"] * 3600, m_model=r["m_dot"] * 3600, P_ref=d["p"], P_model=r["power_el"],
+                         Q_ref=d["q"], Q_model=q, COP_ref=d["q"] / d["p"], COP_model=q / r["power_el"],
+                         eta_v=r["eta_vol"], eta_g=r["eta_global"]))
+    return rows
+
+
+# ---------------------------------------------------------------- baselines
+def baseline(train, test):
+    """eta_vol linear and eta_global quadratic in pressure ratio, fitted on the same points as the model."""
+    vs = np.pi / 4 * calibrated("secop").bore ** 2 * calibrated("secop").stroke * 2900 / 60
+
+    def feats(d):
+        p1, p3, t1 = p_sat(d["te"]), p_sat(d["tc"]), d["ts"] + 273.15
+        rho = CP.PropsSI("D", "P", p1, "T", t1, "R290")
+        h1, s1 = CP.PropsSI("H", "P", p1, "T", t1, "R290"), CP.PropsSI("S", "P", p1, "T", t1, "R290")
+        return p3 / p1, rho, CP.PropsSI("H", "P", p3, "S", s1, "R290") - h1
+
+    f = [feats(d) for d in train]
+    rp = np.array([a[0] for a in f])
+    ev = np.array([d["m"] / (a[1] * vs) for d, a in zip(train, f)])
+    eg = np.array([d["m"] * a[2] / d["p"] for d, a in zip(train, f)])
+    cv, cg = np.polyfit(rp, ev, 1), np.polyfit(rp, eg, 2)
+    fitted, rule = [], []
+    for d in test:
+        r, rho, w = feats(d)
+        m = np.polyval(cv, r) * rho * vs
+        fitted.append((m / d["m"] - 1, m * w / np.polyval(cg, r) / d["p"] - 1))
+        rule.append(((1 - 0.055 * r) * rho * vs / d["m"] - 1, np.nan))
+    return fitted, rule
+
+
+# ---------------------------------------------------------------- physics studies
+def losses(c, r):
+    """Split the indicated work per cycle: ideal loop between line pressures, suction and discharge valve loss."""
+    p, v = np.append(r["pressure"], r["pressure"][0]), np.append(r["volume"], r["volume"][0])
+    pm, dv = 0.5 * (p[1:] + p[:-1]), np.diff(v)
+    tot = -np.sum(pm * dv)
+    suc = np.sum(np.maximum(r["p_s"] - pm, 0) * dv)
+    dis = -np.sum(np.maximum(pm - r["p_d"], 0) * dv)
+    return tot, suc, dis
+
+
+def valve_study():
+    rows = []
+    for name, (te, tcs, sh) in (("secop", (-10, (35, 40, 45, 50, 55, 60), None)), ("bitzer", (0, (40, 45, 50, 55), 28))):
+        c = calibrated(name)
+        for tc in tcs:
+            r = simulate(c, te, tc, 32 if sh is None else te + sh)
+            t, s, d = losses(c, r)
+            rows.append(dict(machine=name, te=te, tc=tc, rp=r["pressure_ratio"], suction_pct=100 * s / t,
+                             discharge_pct=100 * d / t, ideal_pct=100 * (t - s - d) / t, t_dis=r["t_dis"]))
+    c, sweep = calibrated("secop"), []
+    for k in (0.5, 0.7, 0.85, 1, 1.25, 1.5, 2, 3):
+        r = simulate(replace(c, a_suc=c.a_suc * k, a_dis=c.a_dis * k), -10, 45, 32)
+        q = capacity(r, 45, 45)
+        sweep.append(dict(area_factor=k, m=r["m_dot"] * 3600, P=r["power_el"], COP=q / r["power_el"],
+                          eta_v=r["eta_vol"], eta_g=r["eta_global"]))
+    return rows, sweep
+
+
+def sensitivity():
+    out = []
+    for name, te, tc, ts in (("secop", -10, 45, 32), ("bitzer", 0, 45, 28)):
+        c = calibrated(name)
+        b = simulate(c, te, tc, ts)
+        for k in ("clearance", "a_suc", "a_dis", "heat_frac", "eta_em", "p_loss0", "crack_suc", "crack_dis",
+                  "full_suc", "full_dis"):
+            for f in (0.8, 1.2):
+                r = simulate(replace(c, **{k: getattr(c, k) * f}), te, tc, ts)
+                out.append(dict(machine=name, parameter=k, factor=f, dm_pct=100 * (r["m_dot"] / b["m_dot"] - 1),
+                                dP_pct=100 * (r["power_el"] / b["power_el"] - 1),
+                                dCOP_pct=100 * ((r["m_dot"] / r["power_el"]) / (b["m_dot"] / b["power_el"]) - 1)))
+    return out
+
+
+def operating_map():
+    c, rows = calibrated("secop"), []
+    for te in (-30, -20, -10, 0, 10):
+        for tc in (40, 45, 50, 55):
+            r = simulate(c, te, tc, 32)
+            q = capacity(r, tc, tc)
+            rows.append(dict(te=te, tc=tc, rp=r["pressure_ratio"], m=r["m_dot"] * 3600, P=r["power_el"], Q=q,
+                             COP=q / r["power_el"], eta_v=r["eta_vol"], eta_g=r["eta_global"]))
+    return rows
+
+
+def low_superheat():
+    """Bitzer: outside the fitted 21-35 K range the paper reports lubricant effects the model does not contain."""
+    c, rows = calibrated("bitzer"), []
+    for sh in (5, 8, 11, 14, 21, 28, 35):
+        for tc in (40, 50):
+            m, p = da_riva_del_col(0, tc, sh)
+            r = simulate(c, 0, tc, sh)
+            rows.append(dict(sh=sh, tc=tc, dm_pct=100 * (r["m_dot"] / m - 1), dP_pct=100 * (r["power_el"] / p - 1)))
+    return rows
+
+
+def save(name, rows):
+    with open(OUT / f"{name}.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, rows[0].keys())
+        w.writeheader()
+        w.writerows(rows)
+
+
+def main():
+    OUT.mkdir(exist_ok=True)
+    R = {}
+    R["verification"] = verification()
+    R["rating"] = rating()
+    R["valve_loss"], R["valve_area"] = valve_study()
+    R["sensitivity"], R["map"], R["low_superheat"] = sensitivity(), operating_map(), low_superheat()
+    print("physics studies done", flush=True)
+
+    S = load_secop()
+    M, H = [d for d in S if d["set"] == "map"], [d for d in S if d["set"] == "rating"]
+    lo45, hi55 = [d for d in M if d["tc"] == 45], [d for d in M if d["tc"] == 55]
+    cold, warm = [d for d in M if d["te"] <= -20], [d for d in M if d["te"] > -20]
+    jobs = [("secop", M, H, X0, None, "full")]
+    jobs += [("secop", M[:i] + M[i + 1:], [M[i]], X0, None, f"loo{i}") for i in range(len(M))]
+    rng = np.random.default_rng(0)
+    for k in range(8):
+        x0 = [l + (h - l) * u for l, h, u in zip((0.01, 0.02, 0.1, 0.6, 0.0), (0.06, 0.1, 0.5, 0.9, 0.3), rng.random(5))]
+        jobs.append(("secop", M, H, x0, None, f"start{k}"))
+    jobs += [("secop", lo45, hi55, X0, None, "train45_test55"), ("secop", hi55, lo45, X0, None, "train55_test45"),
+             ("secop", cold, warm, X0, None, "trainCold_testWarm"), ("secop", warm, cold, X0, None, "trainWarm_testCold"),
+             ("secop", M, H, X0, {1: 0.30}, "no_valve_loss"), ("secop", M, H, X0, {2: 0.0}, "no_suction_heating"),
+             ("secop", M, H, X0, {4: 0.0}, "no_constant_loss")]
+    B = load_bitzer()
+    jobs += [("bitzer", [d for d in B if d["set"] == "map"], [d for d in B if d["set"] != "map"], X0, None, "bitzer_full")]
+    with ProcessPoolExecutor(10) as ex:
+        F = {}
+        for a in ex.map(job_fit, jobs):
+            F[a["tag"]] = a
+            print(a["tag"], "cost", round(a["cost"], 6), np.round(a["x"], 4).tolist(), "bound", a["at_bound"], flush=True)
+
+    x = np.array(F["full"]["x"])
+    J, res = np.array(F["full"]["jac"]), np.array(F["full"]["resid"])
+    dof = len(res) - 5
+    cov = np.linalg.pinv(J.T @ J) * (res @ res) / dof
+    sd = np.sqrt(np.diag(cov))
+    R["identifiability"] = dict(parameters=dict(zip(KEYS, x.tolist())), std_error=dict(zip(KEYS, sd.tolist())),
+                                rel_std_pct=dict(zip(KEYS, (100 * sd / x).tolist())),
+                                correlation=(cov / np.outer(sd, sd)).tolist(),
+                                cond_scaled=float(np.linalg.cond(J * x)))
+    R["fit_full"] = dict(fit=summ(F["full"]["train"]), held_out=summ(F["full"]["test"]))
+    R["loo"] = dict(summary=summ([F[f"loo{i}"]["test"][0] for i in range(12)]),
+                    points=[dict(te=M[i]["te"], tc=M[i]["tc"], e=F[f"loo{i}"]["test"][0],
+                                 x=F[f"loo{i}"]["x"]) for i in range(12)])
+    R["multistart"] = [dict(tag=t, cost=F[t]["cost"], x=F[t]["x"]) for t in ["full"] + [f"start{k}" for k in range(8)]]
+    R["ablation"] = {t: dict(fit=summ(F[t]["train"]), held_out=summ(F[t]["test"]), x=F[t]["x"], at_bound=F[t]["at_bound"])
+                     for t in ("full", "no_valve_loss", "no_suction_heating", "no_constant_loss")}
+    R["extrapolation"] = {}
+    for t, tr, te in (("full", M, H), ("train45_test55", lo45, hi55), ("train55_test45", hi55, lo45),
+                      ("trainCold_testWarm", cold, warm), ("trainWarm_testCold", warm, cold)):
+        bf, rule = baseline(tr, te)
+        R["extrapolation"][t] = dict(model=summ(F[t]["test"]), baseline=summ(bf),
+                                     rule_m_mean=round(float(np.abs(np.array(rule)[:, 0]).mean() * 100), 2),
+                                     at_bound=F[t]["at_bound"], x=F[t]["x"])
+    bl = [baseline(M[:i] + M[i + 1:], [M[i]])[0][0] for i in range(12)]
+    R["loo"]["baseline_summary"] = summ(bl)
+    R["bitzer"] = dict(fit=summ(F["bitzer_full"]["train"]), held_out=summ(F["bitzer_full"]["test"]), x=F["bitzer_full"]["x"])
+    for k in ("rating", "valve_loss", "valve_area", "sensitivity", "map", "low_superheat"):
+        save(k, R[k])
+    (OUT / "results.json").write_text(json.dumps(R, indent=1, default=float))
+    print("done")
+
+
+if __name__ == "__main__":
+    main()
