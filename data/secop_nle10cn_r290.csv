@@ -1,0 +1,25 @@
+# Secop NLE10CN (105H6175), R290, 220 V / 50 Hz, CSIR, fan 3 m/s. Displacement 10.09 cm3.
+# Source: Secop technical data sheet inside single pack 195B4104 (sheet dated Oct 01, 2026)
+# https://www.secop.com/fr/products/product-selector/single-pack-search/195B4104.pdf
+# set: map = performance table (used for calibration); rating = standard rating points (held out).
+# te, tc = evaporating/condensing temperature; t_suc = return gas temperature; t_liq = liquid temperature [degC]
+# The two EN 12900 points print 20 degC in the liquid column; their capacity and mass flow only agree with
+# saturated liquid at tc, so t_liq = tc is used here.
+set,te,tc,t_suc,t_liq,capacity_W,power_W,m_dot_kg_h
+map,-35,45,32,45,274,236,3.09
+map,-30,45,32,45,347,269,3.92
+map,-20,45,32,45,544,335,6.18
+map,-10,45,32,45,813,398,9.34
+map,0,45,32,45,1164,449,13.53
+map,10,45,32,45,1603,482,18.96
+map,-35,55,32,55,216,245,2.68
+map,-30,55,32,55,282,280,3.53
+map,-20,55,32,55,457,359,5.75
+map,-10,55,32,55,693,439,8.81
+map,0,55,32,55,998,514,12.87
+map,10,55,32,55,1381,577,18.14
+rating,-23.3,54.4,32.2,32.2,488,332,4.96
+rating,-25,55,32,55,362,319,4.54
+rating,-35,40,20,40,286,232,3.28
+rating,-6.7,54.4,35,46.1,873,462,10.00
+rating,-10,45,20,45,782,398,9.63
