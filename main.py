@@ -207,12 +207,12 @@ class CompressorPhysics:
         rev_per_sec = float(rpm) / 60.0
         return self.cylinders * self.V_swept * rev_per_sec * self.volumetric_efficiency()
 
-    def adjusted_suction_state(self, rpm=1500, max_iter=100, tol=1e-8):
+    def adjusted_suction_state(self, rpm=1500):
         """Solve semi-hermetic pre-heating effect on suction state.
 
         The absorbed motor heat raises suction temperature before cylinder entry.
         Because mass flow depends on suction density, and density depends on the
-        heated temperature, this is solved iteratively.
+        heated temperature, the balance is solved in closed form.
 
         Returns:
         - T_s_adj [K]
@@ -230,23 +230,15 @@ class CompressorPhysics:
             rho_off = self.P_s / (self.R * self.T_s)
             return self.T_s, rho_off, 0.0
 
-        # Start from unheated state.
-        t_adj = self.T_s
-
-        for _ in range(int(max_iter)):
-            rho = self.P_s / (self.R * t_adj)
-            m_dot = rho * vdot_suction
-
-            # Avoid divide-by-zero in very low-flow situations.
-            if m_dot <= 1e-12:
-                t_next = self.T_s
-            else:
-                t_next = self.T_s + q_abs / (m_dot * self.cp)
-
-            if abs(t_next - t_adj) < tol:
-                t_adj = t_next
-                break
-            t_adj = t_next
+        # Balance: T = T_s + q_abs / (m_dot * cp) with m_dot = P_s * Vdot / (R * T),
+        # so T = T_s + a * T, which gives T = T_s / (1 - a) for a < 1.
+        a = q_abs * self.R / (self.P_s * vdot_suction * self.cp)
+        if a >= 1.0:
+            raise ValueError(
+                "Motor heat is too large for the suction gas flow: no steady state exists. "
+                "Reduce motor power or heat absorption, or increase the flow."
+            )
+        t_adj = self.T_s / (1.0 - a)
 
         rho_adj = self.P_s / (self.R * t_adj)
         m_dot_adj = rho_adj * vdot_suction
@@ -262,7 +254,8 @@ class CompressorPhysics:
         if not self.is_running:
             return 0.0
         cycle = self.pv_cycle()
-        return float(simpson(y=cycle["pressure"], x=cycle["volume"]))
+        # The closed P-V integral is negative for a compressor; return the work input.
+        return float(-simpson(y=cycle["pressure"], x=cycle["volume"]))
 
     def indicated_power(self, rpm=1500):
         """Return indicated power [kW] for all cylinders."""
@@ -340,7 +333,10 @@ class CompressorPhysics:
                         mass_flow[i, j, k] = summary["mass_flow_rate_kg_s"]
                         eta_v[i, j, k] = summary["volumetric_efficiency"]
                         power[i, j, k] = summary["indicated_power_kW"]
-                        t_discharge[i, j, k] = summary["adjusted_suction_temperature_K"]
+                        t_discharge[i, j, k] = (
+                            summary["adjusted_suction_temperature_K"]
+                            * (self.P_d / self.P_s) ** ((self.n - 1.0) / self.n)
+                        )
                     except Exception:
                         # Mark invalid points as NaN.
                         mass_flow[i, j, k] = np.nan
@@ -503,8 +499,8 @@ def run_streamlit_app():
 
         st.header("Compressor Settings")
         clearance_ratio_pct = st.slider("Clearance Ratio (%)", 0.0, 25.0, 6.0, 0.5)
-        motor_power = st.slider("Motor Power (kW)", 0.0, 80.0, 18.0, 0.5)
-        heat_absorption_pct = st.slider("Heat Absorption Factor (%)", 0.0, 100.0, 35.0, 1.0)
+        motor_power = st.slider("Motor Power (kW)", 0.0, 80.0, 3.0, 0.5)
+        heat_absorption_pct = st.slider("Heat Absorption Factor (%)", 0.0, 100.0, 10.0, 1.0)
         rpm = st.slider("Speed (RPM)", 300, 3600, 1450, 10)
 
         st.header("Pressure Control")
@@ -553,7 +549,11 @@ def run_streamlit_app():
     running_state = compressor.update_control_state(control_pressure)
     st.session_state.compressor_running = running_state
 
-    summary = compressor.performance_summary(rpm=rpm)
+    try:
+        summary = compressor.performance_summary(rpm=rpm)
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
     cycle_data = summary["pv_cycle"]
 
     col1, col2, col3, col4 = st.columns(4)
@@ -650,7 +650,7 @@ def run_streamlit_app():
     st.markdown(
         """
         **Notes**
-        - Semi-hermetic heating is solved iteratively using motor heat absorbed by suction gas.
+        - Semi-hermetic heating is solved from an energy balance using motor heat absorbed by suction gas.
         - ON/OFF control uses a deadband: ON at cut-in, OFF at cut-out, hold state in between.
         - P-V area is integrated numerically to estimate indicated power.
         - The compressor map uses hypothetical data and will be replaced with real manufacturer data.

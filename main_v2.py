@@ -219,7 +219,7 @@ class CompressorPhysics:
         rev_per_sec = float(rpm) / 60.0
         return self.cylinders * self.V_swept * rev_per_sec * self.volumetric_efficiency()
 
-    def adjusted_suction_state(self, rpm=1500, max_iter=100, tol=1e-8):
+    def adjusted_suction_state(self, rpm=1500):
         """Solve semi-hermetic pre-heating effect."""
         if not self.is_running:
             rho_off = self.P_s / (self.R * self.T_s)
@@ -232,18 +232,15 @@ class CompressorPhysics:
             rho_off = self.P_s / (self.R * self.T_s)
             return self.T_s, rho_off, 0.0
 
-        t_adj = self.T_s
-        for _ in range(int(max_iter)):
-            rho = self.P_s / (self.R * t_adj)
-            m_dot = rho * vdot_suction
-            if m_dot <= 1e-12:
-                t_next = self.T_s
-            else:
-                t_next = self.T_s + q_abs / (m_dot * self.cp)
-            if abs(t_next - t_adj) < tol:
-                t_adj = t_next
-                break
-            t_adj = t_next
+        # Balance: T = T_s + q_abs / (m_dot * cp) with m_dot = P_s * Vdot / (R * T),
+        # so T = T_s + a * T, which gives T = T_s / (1 - a) for a < 1.
+        a = q_abs * self.R / (self.P_s * vdot_suction * self.cp)
+        if a >= 1.0:
+            raise ValueError(
+                "Motor heat is too large for the suction gas flow: no steady state exists. "
+                "Reduce motor power or heat absorption, or increase the flow."
+            )
+        t_adj = self.T_s / (1.0 - a)
 
         rho_adj = self.P_s / (self.R * t_adj)
         m_dot_adj = rho_adj * vdot_suction
@@ -259,7 +256,8 @@ class CompressorPhysics:
         if not self.is_running:
             return 0.0
         cycle = self.pv_cycle_with_valves()
-        return float(simpson(y=cycle["pressure"], x=cycle["volume"]))
+        # The closed P-V integral is negative for a compressor; return the work input.
+        return float(-simpson(y=cycle["pressure"], x=cycle["volume"]))
 
     def indicated_power(self, rpm=1500):
         """Indicated power."""
@@ -494,8 +492,8 @@ def run_streamlit_app():
         rpm = st.slider("Speed (RPM)", 300, 3600, 1450, 10)
 
         st.header("🔥 Semi-Hermetic Motor")
-        motor_kw = st.slider("Motor Power (kW)", 0.0, 80.0, 18.0, 0.5)
-        heat_frac_pct = st.slider("Heat Absorption (%)", 0.0, 100.0, 35.0, 1.0)
+        motor_kw = st.slider("Motor Power (kW)", 0.0, 80.0, 3.0, 0.5)
+        heat_frac_pct = st.slider("Heat Absorption (%)", 0.0, 100.0, 10.0, 1.0)
 
         st.header("🎮 Valve Cracking Pressures")
         suction_crack = st.slider("Suction Crack (kPa above chamber)", 5.0, 50.0, 15.0, 0.5)
@@ -541,7 +539,11 @@ def run_streamlit_app():
     running_state = compressor.update_control_state(control_p)
     st.session_state.compressor_running = running_state
 
-    summary = compressor.performance_summary(rpm=rpm)
+    try:
+        summary = compressor.performance_summary(rpm=rpm)
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
 
     # Key Metrics Row
     st.subheader("📊 Real-Time Metrics")
@@ -659,7 +661,7 @@ def run_streamlit_app():
         **Advanced Features:**
         - ✅ Dynamic valve models with pressure-dependent opening/closing
         - ✅ Crankshaft kinematics with interactive position visualization
-        - ✅ Semi-hermetic motor heating with iterative solver
+        - ✅ Semi-hermetic motor heating from a suction-gas energy balance
         - ✅ Polytropic cycle calculations with clearance gas re-expansion
         - ✅ Real-time gauge displays for key metrics
         - ✅ Valve lift profiles showing opening/closing dynamics
